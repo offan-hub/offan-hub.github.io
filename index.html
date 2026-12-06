@@ -356,6 +356,11 @@
   .tg-empty { text-align:center; color:var(--muted); padding:36px 12px; font-size:13px; }
   .tg-toolbar mark, .tg-eff mark, .tg-chain mark, .tg-name mark { background:#fff2a8; color:inherit; border-radius:2px; }
   @media (max-width:700px){ .tg-grid { grid-template-columns:1fr; } }
+  /* 横屏 section 用 display:contents，天赋卡必须占一个命名 grid 区，否则被自动放置到 result 之后 */
+  @media (min-width:900px) and (orientation:landscape){
+    main { grid-template-areas:"space" "library" "talent" "result" "help"; }
+    .tg-section-card { grid-area:talent; }
+  }
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 </head>
@@ -534,9 +539,10 @@
 
 
 
+
   <section>
     <!-- 3. 后天机缘天赋图谱（数据逐字取自 AcquiredAbility 配置表的 v2 工具） -->
-    <div class="card">
+    <div class="card tg-section-card">
       <h2>3. 后天机缘天赋图谱</h2>
       <div class="tg-toolbar">
         <input type="text" id="tgSearch" placeholder="搜索天赋名 / 效果 / 属性，如：连击、暴击、火锅英雄…">

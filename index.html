@@ -331,6 +331,11 @@
   .tg-tab { border:1px solid var(--line); background:#fff; border-radius:18px; padding:5px 12px; font-size:12px; cursor:pointer; color:var(--ink); }
   .tg-tab.on { background:var(--accent); border-color:var(--accent); color:#fff; }
   .tg-hint { font-size:12px; color:var(--muted); margin:6px 0 10px; }
+  .tg-presets { display:flex; gap:7px; flex-wrap:wrap; align-items:center; margin:6px 0 10px; padding:8px 10px; border:1px dashed var(--line); border-radius:9px; background:var(--bg-soft,#f7f8fb); }
+  .tg-presets-label { font-size:12px; font-weight:600; color:var(--ink); white-space:nowrap; }
+  .tg-presets input[type=text] { flex:1; min-width:180px; width:auto; }
+  .tg-presets select { width:auto; min-width:160px; flex:0 1 220px; }
+  .tg-presets-status { flex:1 1 100%; font-size:11.5px; color:var(--muted); min-height:15px; }
   .tg-hint b { color:var(--ink); }
   .tg-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(285px,1fr)); gap:10px; }
   .tg-tcard { background:#fff; border:1px solid var(--line); border-radius:10px; padding:10px 12px; min-width:0; }
@@ -541,6 +546,7 @@
 
 
 
+
   <section>
     <!-- 3. 后天机缘天赋图谱（数据逐字取自 AcquiredAbility 配置表的 v2 工具） -->
     <div class="card tg-section-card">
@@ -555,6 +561,15 @@
           <button class="tg-tab" data-c="组合">组合</button>
         </div>
         <button id="tgClear" class="ghost" title="清空勾选的常驻天赋并回到初始空状态">一键清空选择天赋</button>
+      </div>
+      <div class="tg-presets">
+        <span class="tg-presets-label">线上组合</span>
+        <input type="text" id="tgPresetName" placeholder="给当前保留的天赋起个组合名…">
+        <button id="tgPresetSave" class="primary" title="把当前保留的天赋组合按名称保存到线上 Gist（同名覆盖）">保存组合</button>
+        <select id="tgPresetList" title="从线上 Gist 载入已保存的组合"><option value="">— 选择已保存组合 —</option></select>
+        <button id="tgPresetLoad" title="把选中组合设为当前保留天赋">载入</button>
+        <button id="tgPresetDel" class="ghost" title="从线上 Gist 删除选中组合">删除</button>
+        <span class="tg-presets-status" id="tgPresetStatus"></span>
       </div>
       <div class="tg-hint" id="tgHint"></div>
       <div id="tgRoot"></div>
@@ -5650,7 +5665,95 @@ const ShotCore = (function(){
     document.querySelectorAll('#tgCats .tg-tab').forEach(x => x.classList.toggle('on', x.dataset.c === ''));
     tgRender();
   };
+
+  /* ===== 命名组合：保存到线上 Gist（与法宝库同一个 Gist 的独立文件，不写 localStorage） =====
+     复用「云端同步」已配置的 Token + Gist ID；组合单独存 talent-presets.json，
+     主程序 pushToCloud 只 PATCH treasure-pack-data.json，不会覆盖本文件。
+     保存时先 GET 远端再按名称 upsert 回去，避免多设备并发新增互相覆盖。 */
+  const TG_PRESET_FILE = 'talent-presets.json';
+  const TG_CLOUD_KEY = 'treasurePackGist';
+  let tgPresets = [];
+  function tgCloudCfg(){ try { return JSON.parse(localStorage.getItem(TG_CLOUD_KEY) || 'null'); } catch (e) { return null; } }
+  function tgPresetStatus(m){ const el = tg$('tgPresetStatus'); if (el) el.textContent = m || ''; }
+  async function tgGistApi(path, method, body){
+    const c = tgCloudCfg();
+    const res = await fetch('https://api.github.com' + path, {
+      method: method || 'GET',
+      headers: { 'Authorization': 'Bearer ' + c.token, 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28' },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    if (!res.ok) {
+      let txt = ''; try { const j = await res.json(); txt = j && j.message || ''; } catch (e) {}
+      throw new Error('HTTP ' + res.status + ' ' + (txt || res.statusText));
+    }
+    return res.status === 204 ? null : (await res.json().catch(() => null));
+  }
+  async function tgReadPresets(){
+    const c = tgCloudCfg();
+    if (!(c && c.on && c.token && c.gistId)) throw new Error('请先在「云端同步」配置 GitHub Token 与 Gist ID 并勾选启用');
+    const g = await tgGistApi('/gists/' + encodeURIComponent(c.gistId), 'GET');
+    const f = g && g.files && g.files[TG_PRESET_FILE];
+    if (!f || !f.content) return [];
+    try { const d = JSON.parse(f.content); return Array.isArray(d.presets) ? d.presets : []; } catch (e) { return []; }
+  }
+  async function tgWritePresets(presets){
+    const c = tgCloudCfg();
+    const content = JSON.stringify({ version: 1, presets }, null, 2);
+    await tgGistApi('/gists/' + encodeURIComponent(c.gistId), 'PATCH', { files: { [TG_PRESET_FILE]: { content } } });
+  }
+  function tgFillPresetList(){
+    const sel = tg$('tgPresetList'); if (!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">— 选择已保存组合 —</option>' + tgPresets.map(p =>
+      '<option value="' + tgEscape(p.name) + '">' + tgEscape(p.name) + '（' + ((p.talents || []).length) + ' 条）</option>').join('');
+    if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+  }
+  const tgPresetName = tg$('tgPresetName');
+  const tgPresetSaveBtn = tg$('tgPresetSave');
+  if (tgPresetSaveBtn) tgPresetSaveBtn.onclick = async () => {
+    const name = ((tgPresetName && tgPresetName.value) || '').trim();
+    if (!name) { tgPresetStatus('请先填写组合名称'); return; }
+    if (!tgKeep.size) { tgPresetStatus('请先勾选要保留的天赋（卡片上的 ☆ 保留）'); return; }
+    try {
+      const remote = await tgReadPresets();                       // 先读远端，按名称 upsert，避免覆盖别处新增
+      const item = { name, talents: [...tgKeep].sort((a, b) => a - b), updatedAt: Date.now() };
+      const idx = remote.findIndex(p => p && p.name === name);
+      if (idx >= 0) remote[idx] = item; else remote.push(item);
+      await tgWritePresets(remote);
+      tgPresets = remote; tgFillPresetList();
+      if (tgPresetName) tgPresetName.value = '';
+      tgPresetStatus('☁ 已保存到线上 Gist：' + name + '（' + item.talents.length + ' 条天赋）');
+    } catch (e) { tgPresetStatus('保存失败：' + (e && e.message || e)); }
+  };
+  const tgPresetLoadBtn = tg$('tgPresetLoad');
+  if (tgPresetLoadBtn) tgPresetLoadBtn.onclick = () => {
+    const sel = tg$('tgPresetList'); const name = sel && sel.value;
+    const p = tgPresets.find(x => x && x.name === name);
+    if (!p) { tgPresetStatus('请先选择一个已保存组合'); return; }
+    tgKeep = new Set((p.talents || []).map(Number)); tgSaveKeep();
+    tgKw = ''; tgAttr = ''; tgCat = '';
+    if (tgSearch) tgSearch.value = '';
+    if (tgAttrSel) tgAttrSel.value = '';
+    document.querySelectorAll('#tgCats .tg-tab').forEach(x => x.classList.toggle('on', x.dataset.c === ''));
+    tgRender();
+    tgPresetStatus('已载入组合「' + p.name + '」（' + tgKeep.size + ' 条天赋，已设为当前保留）');
+  };
+  const tgPresetDelBtn = tg$('tgPresetDel');
+  if (tgPresetDelBtn) tgPresetDelBtn.onclick = async () => {
+    const sel = tg$('tgPresetList'); const name = sel && sel.value;
+    if (!name) { tgPresetStatus('请先选择要删除的组合'); return; }
+    if (!confirm('确定从线上 Gist 删除组合「' + name + '」吗？')) return;
+    try {
+      const remote = await tgReadPresets();
+      const next = remote.filter(p => !(p && p.name === name));
+      await tgWritePresets(next);
+      tgPresets = next; tgFillPresetList();
+      tgPresetStatus('已从线上 Gist 删除组合「' + name + '」');
+    } catch (e) { tgPresetStatus('删除失败：' + (e && e.message || e)); }
+  };
   tgRender();
+  tgReadPresets().then(list => { tgPresets = list; tgFillPresetList(); tgPresetStatus('已载入 ' + list.length + ' 个线上组合'); })
+    .catch(e => tgPresetStatus('线上组合未加载：' + (e && e.message || e)));
 
 </script>
 </body>

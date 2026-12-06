@@ -599,6 +599,8 @@
 
 
   </section>
+
+
   <section>
     <!-- 4. 后天机缘天赋图谱（数据逐字取自 AcquiredAbility 配置表的 v2 工具） -->
     <div class="card tg-section-card">
@@ -3381,6 +3383,24 @@ const ShotCore = (function(){
     }
     return res.status===204? null : (await res.json().catch(()=>null));
   }
+  // 读取 Gist 文件全文：GitHub 对 >1MB 的文件会把 content 截断并置 truncated=true，
+  // 此时必须改用 raw_url 取全文，否则 JSON.parse 半截数据会抛「Unexpected end of JSON input」。
+  async function gistFileText(f, token){
+    let txt = (f && typeof f.content==='string') ? f.content : '';
+    if(f && f.truncated && f.raw_url){
+      try{
+        const r=await fetch(f.raw_url,{ headers:{ 'Authorization':'Bearer '+token, 'Accept':'application/vnd.github.raw' } });
+        if(r.ok) txt=await r.text();
+      }catch(e){}
+    }
+    return txt;
+  }
+  // 统一解析 Gist 数据：empty=空文件/仅空白，ok=有效 JSON，bad=非空但解析失败（截断/损坏）
+  function parseGistData(txt){
+    const s=(txt==null?'':String(txt));
+    if(s.trim()==='') return { kind:'empty', data:null };
+    try{ return { kind:'ok', data:JSON.parse(s) }; }catch(e){ return { kind:'bad', data:null, err:e }; }
+  }
   // 按名称主键做「并集合并」：同名法宝取 one 方（胜方）覆盖，其余并集。
   // 这是跨设备离线编辑后能互相补全、互不覆盖的关键。
   // 同名「扁平条 + 分档条」共存时丢弃扁平条：分档条才是权威表示（分档后遗留的裸条目会与 Q 档重复）
@@ -3434,8 +3454,12 @@ const ShotCore = (function(){
       if(c.gistId){
         try{
           const g=await gistApi('/gists/'+encodeURIComponent(c.gistId),'GET');
-          const f=g.files && g.files[GIST_FILE];
-          if(f&&f.content){ const d=JSON.parse(f.content); if(Array.isArray(d.library)) base={ version:2, library:d.library, groups:d.groups||[], deleted:d.deleted||[], deletedGroups:d.deletedGroups||[], revivedGroups:d.revivedGroups||[] }; }
+          const f=g && g.files && g.files[GIST_FILE];
+          if(f){
+            const p=parseGistData(await gistFileText(f,c.token));
+            if(p.kind==='ok' && Array.isArray(p.data.library)) base={ version:2, library:p.data.library, groups:p.data.groups||[], deleted:p.data.deleted||[], deletedGroups:p.data.deletedGroups||[], revivedGroups:p.data.revivedGroups||[] };
+            // 远端为空/无法解析时 base 保持空对象：按「本地数据」推送，不因旧数据损坏而中断
+          }
         }catch(e){ /* 读不到旧数据则当作空 */ }
       }
       // 合并删除墓碑：本地 + 云端 已删除名称的并集（法宝 + 组别）
@@ -3465,16 +3489,27 @@ const ShotCore = (function(){
     try{
       const c=cloudCfg();
       const g=await gistApi('/gists/'+encodeURIComponent(c.gistId),'GET');
+      if(!g){ setCloudStatus('读取 Gist 返回空响应（可能网络/代理异常），请稍后重试。'); return; }
       const f=g.files && g.files[GIST_FILE];
-      if(!f||!f.content){ setCloudStatus('Gist 中暂无数据（可先点“立即推送”上传本地数据）'); return; }
-      const data=JSON.parse(f.content);
+      if(!f){ setCloudStatus('Gist 中暂无 treasure-pack-data.json（可点「⬆ 立即推送到 Gist」上传本地数据）'); return; }
+      const p=parseGistData(await gistFileText(f,c.token));
+      if(p.kind==='empty'){
+        // 远端是空文件：本地有数据就直接上传（等价于首次启用同步），避免卡在报错
+        if(library.length){ setCloudStatus('Gist 文件为空，正在用本地数据上传…'); await pushToCloud(); }
+        else setCloudStatus('Gist 文件为空，本地也暂无数据。');
+        return;
+      }
+      if(p.kind==='bad'){ setCloudStatus('Gist 数据无法解析（文件被截断或已损坏）。为避免误覆盖，已停止拉取；可点「⬆ 立即推送到 Gist」用本地数据重建。'); return; }
+      const data=p.data||{};
       // 合并删除墓碑：本地 + 云端 已删除名称的并集（法宝 + 组别）
-      const del=new Set([...(data.deleted||[]), ...deletedNames]);
-      const gTomb=groupTombstones(data.deletedGroups, data.revivedGroups), delG=gTomb.del;
+      const del=new Set([...(Array.isArray(data.deleted)?data.deleted:[]), ...deletedNames]);
+      const gTomb=groupTombstones(Array.isArray(data.deletedGroups)?data.deletedGroups:[], Array.isArray(data.revivedGroups)?data.revivedGroups:[]), delG=gTomb.del;
       deletedNames=del; saveDeleted(del); deletedGroupNames=delG; saveDeletedGroups(delG);
       // 合并：Gist 覆盖本地同名项，其余并集，再剔除墓碑项（法宝 + 组别）
-      const mergedLib=dropFlatTierDuplicates(mergeItems(library.map(serializeLibItem), data.library||[])).filter(t=>!del.has(String(t.id||t.name)));
-      const mergedGrp=mergeGroups(groups.map(g=>({id:g.id,name:g.name,enabled:!!g.enabled})), data.groups||[]).filter(g=>!delG.has(String(g.id||g.name)) && !delG.has(String(g.name||g.id)));
+      const remoteLib=Array.isArray(data.library)?data.library:[];
+      const remoteGrp=Array.isArray(data.groups)?data.groups:[];
+      const mergedLib=dropFlatTierDuplicates(mergeItems(library.map(serializeLibItem), remoteLib)).filter(t=>!del.has(String(t.id||t.name)));
+      const mergedGrp=mergeGroups(groups.map(g=>({id:g.id,name:g.name,enabled:!!g.enabled})), remoteGrp).filter(g=>!delG.has(String(g.id||g.name)) && !delG.has(String(g.name||g.id)));
       if(mergedLib.length===0 && mergedGrp.length===0){ setCloudStatus('Gist 为空（或所法宝均已被删除）'); renderInventory(); renderGroups(); renderQuickShapes(); return; }
       rebuildFromMerged(mergedLib, mergedGrp);
       saveLocalOnly(); renderInventory(); renderGroups(); renderQuickShapes();
@@ -5695,8 +5730,14 @@ const ShotCore = (function(){
     if (!(c && c.on && c.token && c.gistId)) throw new Error('请先在「云端同步」配置 GitHub Token 与 Gist ID 并勾选启用');
     const g = await tgGistApi('/gists/' + encodeURIComponent(c.gistId), 'GET');
     const f = g && g.files && g.files[TG_PRESET_FILE];
-    if (!f || !f.content) return [];
-    try { const d = JSON.parse(f.content); return Array.isArray(d.presets) ? d.presets : []; } catch (e) { return []; }
+    if (!f) return [];
+    let txt = (typeof f.content === 'string') ? f.content : '';
+    // 文件 >1MB 时 content 会被截断，改用 raw_url 取全文，避免解析半截 JSON 报错
+    if (f.truncated && f.raw_url) {
+      try { const r = await fetch(f.raw_url, { headers: { 'Authorization': 'Bearer ' + c.token, 'Accept': 'application/vnd.github.raw' } }); if (r.ok) txt = await r.text(); } catch (e) {}
+    }
+    if (!txt || !txt.trim()) return [];
+    try { const d = JSON.parse(txt); return Array.isArray(d.presets) ? d.presets : []; } catch (e) { return []; }
   }
   async function tgWritePresets(presets){
     const c = tgCloudCfg();
